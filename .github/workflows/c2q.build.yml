@@ -1,0 +1,196 @@
+name: Build c2q BakaSU + NoMount Kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-c2q:
+    name: Build c2q boot.img and dtbo.img
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout AstroByteX source
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu \
+            python3 \
+            adb \
+            zip \
+            curl \
+            xz-utils \
+            llvm \
+            lld \
+            dwarves \
+            git \
+            unzip \
+            wget \
+            zstd \
+            jq \
+            ccache
+
+      - name: Download Clang toolchain
+        run: |
+          wget -O llvm.tar.zst \
+            https://github.com/Ylarod/setup-ndk-clang/releases/download/prebuilt/clang-linux-x86-ndk-r29-r563880c.tar.zst
+
+          mkdir -p llvm-21
+          tar -I unzstd -xf llvm.tar.zst -C llvm-21
+          rm -f llvm.tar.zst
+
+          echo "$GITHUB_WORKSPACE/llvm-21/bin" >> "$GITHUB_PATH"
+
+      - name: Replace old KernelSU with latest BakaSU
+        shell: bash
+        run: |
+          set -e
+
+          git config -f .gitmodules \
+            submodule.KernelSU.url \
+            https://github.com/Baka-SU/BakaSU.git
+
+          git config -f .gitmodules \
+            submodule.KernelSU.branch \
+            main
+
+          git submodule sync --recursive
+
+          git submodule deinit -f KernelSU || true
+          rm -rf .git/modules/KernelSU
+          rm -rf KernelSU
+
+          git submodule update --init KernelSU
+
+          cd KernelSU
+          git fetch --depth=1 origin main
+          git checkout -B main origin/main
+          cd ..
+
+          echo "KernelSU remote:"
+          git -C KernelSU remote -v
+
+          echo "BakaSU commit:"
+          git -C KernelSU log -1 --oneline
+
+      - name: Integrate latest stable NoMount into kernel
+        shell: bash
+        run: |
+          set -e
+
+          curl -fsSL \
+            https://raw.githubusercontent.com/maxsteeel/nomount/master/kernel/setup.sh \
+            | bash -
+
+          test -L fs/nomount
+          test -f fs/Makefile
+          test -f fs/Kconfig
+
+          grep -q 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile
+          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig
+
+          echo "NoMount integration:"
+          ls -l fs/nomount
+          grep -n "nomount" fs/Makefile
+          grep -n "fs/nomount/Kconfig" fs/Kconfig
+
+      - name: Enable KSU and NoMount
+        shell: bash
+        run: |
+          set -e
+
+          CONFIG_FILE="arch/arm64/configs/ksu.config"
+
+          grep -q '^CONFIG_KSU=y$' "$CONFIG_FILE" || \
+            echo 'CONFIG_KSU=y' >> "$CONFIG_FILE"
+
+          grep -q '^CONFIG_NOMOUNT=y$' "$CONFIG_FILE" || \
+            echo 'CONFIG_NOMOUNT=y' >> "$CONFIG_FILE"
+
+          echo "Enabled configuration:"
+          grep -E '^CONFIG_(KSU|NOMOUNT)=' "$CONFIG_FILE"
+
+      - name: Clean previous build output
+        run: |
+          rm -rf out
+          rm -f boot.img dtbo.img
+
+      - name: Build c2q boot.img and dtbo.img
+        shell: bash
+        run: |
+          set -e
+
+          chmod +x build_boot.sh
+
+          ./build_boot.sh \
+            c2q \
+            "$GITHUB_WORKSPACE/llvm-21"
+
+      - name: Verify build configuration
+        shell: bash
+        run: |
+          set -e
+
+          test -s boot.img
+          test -s dtbo.img
+
+          echo "Final kernel configuration:"
+          grep -E '^CONFIG_(KSU|NOMOUNT)=' out/.config || true
+
+          echo
+          echo "Generated files:"
+          ls -lh boot.img dtbo.img
+
+      - name: Download latest NoMount module
+        shell: bash
+        run: |
+          set -e
+
+          NOMOUNT_URL="$(
+            curl -fsSL \
+              https://api.github.com/repos/maxsteeel/nomount/releases/latest \
+            | jq -r '
+                .assets[]
+                | select(.name | endswith(".zip"))
+                | .browser_download_url
+              ' \
+            | head -n 1
+          )"
+
+          test -n "$NOMOUNT_URL"
+          test "$NOMOUNT_URL" != "null"
+
+          echo "Downloading:"
+          echo "$NOMOUNT_URL"
+
+          curl -fL "$NOMOUNT_URL" \
+            -o NoMount-latest.zip
+
+          ls -lh NoMount-latest.zip
+
+      - name: Upload boot and dtbo artifacts
+        uses: actions/upload-artifact@v5
+        with:
+          name: Astro-c2q-BakaSU-NoMount
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            boot.img
+            dtbo.img
+            NoMount-latest.zip
+            out/.config
