@@ -1,0 +1,529 @@
+name: Build c2q BakaSU + NoMount
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-c2q:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout AstroByteX kernel
+        uses: actions/checkout@v4
+        with:
+          ref: sm8250
+          submodules: false
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache clang-14 curl flex \
+            gcc-aarch64-linux-gnu git libelf-dev libssl-dev lld-14 \
+            llvm-14 llvm-14-dev python3 python3-pip rsync unzip wget \
+            xz-utils zip zstd
+
+      - name: Prepare LLVM 14 toolchain and ccache
+        shell: bash
+        run: |
+          set -euxo pipefail
+          TOOLCHAIN=/usr/lib/llvm-14
+          CCACHE_DIR="$HOME/.cache/ccache"
+
+          test -x "$TOOLCHAIN/bin/clang"
+          test -x "$TOOLCHAIN/bin/ld.lld"
+          test -x "$TOOLCHAIN/bin/llvm-ar"
+
+          mkdir -p "$CCACHE_DIR" "$HOME/ccache-bin"
+          for compiler in clang clang++ clang-cpp; do
+            ln -sf "$(command -v ccache)" "$HOME/ccache-bin/$compiler"
+          done
+
+          {
+            echo "TOOLCHAIN=$TOOLCHAIN"
+            echo "CCACHE_DIR=$CCACHE_DIR"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CCACHE_MAXSIZE=6G"
+            echo "CCACHE_PATH=$TOOLCHAIN/bin:/usr/bin"
+          } >> "$GITHUB_ENV"
+          echo "$HOME/ccache-bin" >> "$GITHUB_PATH"
+          echo "$TOOLCHAIN/bin" >> "$GITHUB_PATH"
+
+          export PATH="$HOME/ccache-bin:$TOOLCHAIN/bin:$PATH"
+          ccache --set-config=compiler_check=content
+          ccache --max-size=6G
+          ccache --zero-stats
+          ccache --show-config
+          clang --version
+          ld.lld --version
+
+      - name: Initialize BakaSU
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          rm -rf KernelSU
+          rm -rf .git/modules/KernelSU
+
+          git clone --depth=1 --branch main \
+            https://github.com/Baka-SU/BakaSU.git KernelSU
+
+          test -f KernelSU/kernel/Kconfig
+          test -f KernelSU/kernel/Makefile
+          git -C KernelSU log -1 --oneline
+
+      - name: Initialize Astro required submodules
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git submodule sync --recursive
+          git submodule update --init --depth=1 Baseband-guard mkbootimg
+          test -d Baseband-guard
+          test -f mkbootimg/mkbootimg.py
+
+      - name: Integrate NoMount v2.3.1 into kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          rm -rf NoMount
+          curl -fsSL \
+            https://raw.githubusercontent.com/maxsteeel/nomount/v2.3.1/kernel/setup.sh \
+            | bash -s v2.3.1
+
+          test -L fs/nomount
+          test -f fs/nomount/Kconfig
+          test -f fs/nomount/Makefile
+
+          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig || \
+            printf '\nsource "fs/nomount/Kconfig"\n' >> fs/Kconfig
+          grep -q 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile || \
+            printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+
+          grep -n 'nomount' fs/Kconfig fs/Makefile
+
+      - name: Configure BakaSU manual hook and NoMount
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          CONFIG=arch/arm64/configs/ksu.config
+          : > "$CONFIG"
+
+          add_config() {
+            local symbol="$1"
+            local value="$2"
+            sed -i "/^CONFIG_${symbol}=\|^# CONFIG_${symbol} is not set$/d" "$CONFIG"
+            printf 'CONFIG_%s=%s\n' "$symbol" "$value" >> "$CONFIG"
+          }
+
+          add_config KSU y
+          add_config KSU_MANUAL_HOOK y
+          add_config KALLSYMS y
+          add_config KALLSYMS_ALL y
+          add_config NOMOUNT y
+
+          cat "$CONFIG"
+
+      - name: Apply BakaSU manual hooks for Linux 4.19
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          def read(name):
+              return Path(name).read_text()
+
+          def write(name, text):
+              Path(name).write_text(text)
+
+          def insert_before(text, needle, block):
+              if block.strip() in text:
+                  return text
+              pos = text.find(needle)
+              if pos < 0:
+                  raise RuntimeError(f"cannot find insertion point: {needle}")
+              return text[:pos] + block + text[pos:]
+
+          # fs/exec.c
+          name = "fs/exec.c"
+          text = read(name)
+          exec_decl = '''
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_execveat(int *fd,
+                                         struct filename **filename_ptr,
+                                         void *argv,
+                                         void *envp,
+                                         int *flags);
+          extern int ksu_handle_post_execveat(int *fd,
+                                              struct filename **filename_ptr,
+                                              void *argv,
+                                              void *envp,
+                                              int *flags,
+                                              int *retval);
+          #endif
+
+          '''
+          if "ksu_handle_execveat" not in text:
+              text = insert_before(text, "static int do_execveat_common(", exec_decl)
+              pattern = re.compile(
+                  r"(static int do_execveat_common\(int fd, struct filename \*filename,\n"
+                  r"\s+struct user_arg_ptr argv,\n"
+                  r"\s+struct user_arg_ptr envp,\n"
+                  r"\s+int flags\)\n\{)\n"
+                  r"\s+return __do_execve_file\(fd, filename, argv, envp, flags(?:, NULL)?\);\n"
+                  r"\}")
+              replacement = r'''\1
+              int retval;
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+              ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+          #endif
+              retval = __do_execve_file(fd, filename, argv, envp, flags, NULL);
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+              ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
+          #endif
+              return retval;
+          }'''
+              text, count = pattern.subn(replacement, text, count=1)
+              if count != 1:
+                  raise RuntimeError("cannot patch do_execveat_common() in fs/exec.c")
+              write(name, text)
+
+          # fs/open.c
+          name = "fs/open.c"
+          text = read(name)
+          open_decl = '''
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_faccessat(int *dfd,
+                                          const char __user **filename_user,
+                                          int *mode,
+                                          int *flags);
+          #endif
+
+          '''
+          if "ksu_handle_faccessat" not in text:
+              text = insert_before(text, "SYSCALL_DEFINE3(faccessat,", open_decl)
+              pattern = re.compile(
+                  r"(SYSCALL_DEFINE3\(faccessat,[^\n]*\n\{)\n"
+                  r"[ \t]*(return do_faccessat\(dfd, filename, mode\);\n"
+                  r"[ \t]*\})"
+              )
+              new = r'''\1
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+              ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+          #endif
+              return do_faccessat(dfd, filename, mode);
+          }'''
+              text, count = pattern.subn(new, text, count=1)
+              if count != 1:
+                  raise RuntimeError("cannot patch faccessat() in fs/open.c")
+              write(name, text)
+
+          # fs/stat.c
+          name = "fs/stat.c"
+          text = read(name)
+          stat_decl = '''
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_stat(int *dfd,
+                                     const char __user **filename_user,
+                                     int *flags);
+          extern void ksu_handle_newfstat_ret(unsigned int *fd,
+                                               struct stat __user **statbuf_ptr);
+          #if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
+          extern void ksu_handle_fstat64_ret(unsigned long *fd,
+                                             struct stat64 __user **statbuf_ptr);
+          #endif
+          #endif
+
+          '''
+          if "ksu_handle_stat" not in text:
+              text = insert_before(text, "#ifdef __ARCH_WANT_OLD_STAT", stat_decl)
+
+              old = '''\tstruct kstat stat;
+          \tint error;
+
+          \terror = vfs_fstatat(dfd, filename, &stat, flag);'''
+              new = '''\tstruct kstat stat;
+          \tint error;
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_stat(&dfd, &filename, &flag);
+          #endif
+
+          \terror = vfs_fstatat(dfd, filename, &stat, flag);'''
+              if old not in text:
+                  raise RuntimeError("cannot patch newfstatat()/fstatat64() in fs/stat.c")
+              text = text.replace(old, new, 1)
+
+              old = '''\tif (!error)
+          \t\terror = cp_new_stat(&stat, statbuf);
+          \treturn error;
+          }
+
+          static int do_readlinkat'''
+              new = '''\tif (!error)
+          \t\terror = cp_new_stat(&stat, statbuf);
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_newfstat_ret(&fd, &statbuf);
+          #endif
+          \treturn error;
+          }
+
+          static int do_readlinkat'''
+              if old not in text:
+                  raise RuntimeError("cannot patch newfstat() in fs/stat.c")
+              text = text.replace(old, new, 1)
+
+              old = '''\tif (!error)
+          \t\terror = cp_new_stat64(&stat, statbuf);
+          \treturn error;
+          }
+
+          SYSCALL_DEFINE4(fstatat64,'''
+              new = '''\tif (!error)
+          \t\terror = cp_new_stat64(&stat, statbuf);
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_fstat64_ret(&fd, &statbuf);
+          #endif
+          \treturn error;
+          }
+
+          SYSCALL_DEFINE4(fstatat64,'''
+              if old not in text:
+                  raise RuntimeError("cannot patch fstat64() in fs/stat.c")
+              text = text.replace(old, new, 1)
+              write(name, text)
+
+          # kernel/reboot.c
+          name = "kernel/reboot.c"
+          text = read(name)
+          reboot_decl = '''
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_sys_reboot(int magic1, int magic2,
+                                           unsigned int cmd,
+                                           void __user **arg);
+          #endif
+
+          '''
+          if "ksu_handle_sys_reboot" not in text:
+              text = insert_before(text, "SYSCALL_DEFINE4(reboot,", reboot_decl)
+              old = '''\tchar buffer[256];
+          \tint ret = 0;
+          \t/* We only trust the superuser with rebooting the system. */'''
+              new = '''\tchar buffer[256];
+          \tint ret = 0;
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
+          #endif
+          \t/* We only trust the superuser with rebooting the system. */'''
+              if old not in text:
+                  raise RuntimeError("cannot patch reboot() in kernel/reboot.c")
+              text = text.replace(old, new, 1)
+              write(name, text)
+
+          # kernel/sys.c: setresuid hook
+          name = "kernel/sys.c"
+          text = read(name)
+          sys_decl = '''
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern int ksu_handle_setresuid(uid_t ruid, uid_t euid, uid_t suid);
+          #endif
+
+          '''
+          if "ksu_handle_setresuid" not in text:
+              text = insert_before(text, "long __sys_setresuid(", sys_decl)
+              old = '''\tkuid_t kruid, keuid, ksuid;
+          \tbool ruid_new, euid_new, suid_new;'''
+              new = '''\tkuid_t kruid, keuid, ksuid;
+          \tbool ruid_new, euid_new, suid_new;
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \t(void)ksu_handle_setresuid(ruid, euid, suid);
+          #endif'''
+              if old not in text:
+                  raise RuntimeError("cannot patch __sys_setresuid() in kernel/sys.c")
+              text = text.replace(old, new, 1)
+              write(name, text)
+
+          # fs/read_write.c: sys_read hook
+          name = "fs/read_write.c"
+          text = read(name)
+          rw_decl = '''
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          extern bool ksu_init_rc_hook __read_mostly;
+          extern int ksu_handle_sys_read(unsigned int fd,
+                                         char __user **buf_ptr,
+                                         size_t *count_ptr);
+          #endif
+
+          '''
+          if "ksu_handle_sys_read" not in text:
+              text = insert_before(text, "SYSCALL_DEFINE3(read,", rw_decl)
+              old = '''SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
+          {
+          \tssize_t ret = -EBADF;
+          \tint fput_needed;
+          \tstruct fd f = fdget_pos(fd);'''
+              new = '''SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
+          {
+          \tssize_t ret = -EBADF;
+          \tint fput_needed;
+          \tstruct fd f = fdget_pos(fd);
+          #ifdef CONFIG_KSU_MANUAL_HOOK
+          \tif (unlikely(ksu_init_rc_hook))
+          \t\tksu_handle_sys_read(fd, &buf, &count);
+          #endif'''
+              if old not in text:
+                  raise RuntimeError("cannot patch SYSCALL_DEFINE3(read) in fs/read_write.c")
+              text = text.replace(old, new, 1)
+              write(name, text)
+
+          print("All BakaSU manual hooks were applied")
+          PY
+
+          grep -n "ksu_handle_" fs/exec.c fs/open.c fs/stat.c kernel/reboot.c kernel/sys.c fs/read_write.c
+
+      - name: Verify BakaSU hooks were applied
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for pair in \
+            "fs/exec.c:ksu_handle_execveat" \
+            "fs/exec.c:ksu_handle_post_execveat" \
+            "fs/open.c:ksu_handle_faccessat" \
+            "fs/stat.c:ksu_handle_stat" \
+            "fs/stat.c:ksu_handle_newfstat_ret" \
+            "fs/stat.c:ksu_handle_fstat64_ret" \
+            "kernel/reboot.c:ksu_handle_sys_reboot" \
+            "kernel/sys.c:ksu_handle_setresuid" \
+            "fs/read_write.c:ksu_handle_sys_read"; do
+            file="${pair%%:*}"; sym="${pair##*:}"
+            grep -q "$sym" "$file" || {
+              echo "HOOK MISSING: $sym in $file" >&2
+              exit 1
+            }
+          done
+          echo "All BakaSU hooks present in source"
+
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-llvm14-v1
+          restore-keys: |
+            ccache-${{ runner.os }}-llvm14-
+
+      - name: Prevent old KernelSU refetch
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sed -i \
+            '/^[[:space:]]*git submodule update --init --recursive[[:space:]]*$/d' \
+            build_boot.sh
+          grep -n "submodule\|KernelSU" build_boot.sh || true
+
+      - name: Check Astro build files
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -x build_boot.sh || chmod +x build_boot.sh
+          test -f KernelSU/kernel/Kconfig
+          test -f mkbootimg/mkbootimg.py
+
+      - name: Clean previous build output
+        shell: bash
+        run: |
+          set -euxo pipefail
+          rm -rf out
+          rm -f boot.img dtbo.img
+
+      - name: Build c2q boot.img and dtbo.img
+        shell: bash
+        run: |
+          set -euxo pipefail
+          chmod +x build_boot.sh
+          export PATH="$HOME/ccache-bin:$TOOLCHAIN/bin:$PATH"
+          echo "CPU threads: $(nproc)"
+          clang --version
+          ccache --zero-stats
+          ./build_boot.sh c2q "$TOOLCHAIN"
+          echo
+          ccache --show-stats
+
+      - name: Verify final kernel configuration and output
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -s boot.img
+          test -s dtbo.img
+          test -s out/.config
+          test -s out/arch/arm64/boot/Image
+
+          for symbol in CONFIG_KSU CONFIG_KSU_MANUAL_HOOK CONFIG_KALLSYMS_ALL CONFIG_NOMOUNT; do
+            grep -qx "${symbol}=y" out/.config || {
+              echo "Required kernel option is not enabled: ${symbol}" >&2
+              exit 1
+            }
+          done
+
+          file boot.img dtbo.img
+          ls -lh boot.img dtbo.img
+
+      - name: Download matching NoMount v2.3.1 module
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p artifacts
+          curl -fL \
+            -o artifacts/NoMount-v2.3.1-release-785.zip \
+            https://github.com/maxsteeel/nomount/releases/download/v2.3.1/NoMount-v2.3.1-release-785.zip
+          test -s artifacts/NoMount-v2.3.1-release-785.zip
+          sha256sum artifacts/NoMount-v2.3.1-release-785.zip
+
+      - name: Collect successful build artifacts
+        if: success()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p artifacts
+          cp -f boot.img artifacts/boot-c2q-bakasu-nomount.img
+          cp -f dtbo.img artifacts/dtbo-c2q-bakasu-nomount.img
+          cp -f out/.config artifacts/c2q-kernel.config
+          sha256sum artifacts/* | tee artifacts/SHA256SUMS
+
+      - name: Upload successful build artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c2q-bakasu-nomount-boot-dtbo
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c2q-bakasu-nomount-failure-debug
+          path: |
+            out/.config
+            out/.config.old
+            boot.img
+            dtbo.img
+            fs/exec.c
+            fs/open.c
+            fs/stat.c
+            kernel/reboot.c
+            kernel/sys.c
+            fs/read_write.c
+          if-no-files-found: ignore
+          retention-days: 7
