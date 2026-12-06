@@ -9,12 +9,12 @@ permissions:
 jobs:
   build-c2q:
     name: Build Samsung c2q kernel
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
       KSU_REF: v3.3.1
       NOMOUNT_REF: v2.3.1
-      TOOLCHAIN: /usr/lib/llvm-14
+      TOOLCHAIN: ${{ github.workspace }}/llvm-21
 
     steps:
       - name: Checkout kernel source
@@ -30,19 +30,34 @@ jobs:
           set -euxo pipefail
           sudo apt-get update
           sudo apt-get install -y \
-            bc bison build-essential ccache clang-14 curl flex \
-            gcc-aarch64-linux-gnu git libelf-dev libssl-dev lld-14 \
-            llvm-14 llvm-14-dev python3 rsync unzip zip zstd
+            bc bison build-essential ccache curl dwarves flex \
+            gcc-aarch64-linux-gnu git libelf-dev libssl-dev \
+            python3 rsync unzip wget xz-utils zip zstd
+
+      - name: Download LLVM 21 used by the upstream c2q build
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fL \
+            -o llvm.tar.zst \
+            https://github.com/Ylarod/setup-ndk-clang/releases/download/prebuilt/clang-linux-x86-ndk-r29-r563880c.tar.zst
+          mkdir -p "$TOOLCHAIN"
+          tar -I unzstd -xf llvm.tar.zst -C "$TOOLCHAIN"
+          rm -f llvm.tar.zst
+          test -x "$TOOLCHAIN/bin/clang"
+          test -x "$TOOLCHAIN/bin/ld.lld"
+          test -x "$TOOLCHAIN/bin/llvm-ar"
+          "$TOOLCHAIN/bin/clang" --version
 
       - name: Restore compiler cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-llvm14-${{ hashFiles('build_boot.sh', 'arch/arm64/configs/ksu.config') }}
+          key: ccache-${{ runner.os }}-llvm21-${{ hashFiles('build_boot.sh', 'arch/arm64/configs/ksu.config') }}
           restore-keys: |
-            ccache-${{ runner.os }}-llvm14-
+            ccache-${{ runner.os }}-llvm21-
 
-      - name: Prepare LLVM 14 and ccache
+      - name: Prepare LLVM 21 and ccache
         shell: bash
         run: |
           set -euxo pipefail
@@ -98,6 +113,44 @@ jobs:
           test "$(git -C KernelSU describe --tags --exact-match)" = "$KSU_REF"
           git -C KernelSU log -1 --format='%H %s'
 
+      - name: Isolate the legacy NoMount v10 hooks in the CI workspace
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          kconfig = Path("fs/Kconfig")
+          text = kconfig.read_text()
+          old = 'config NOMOUNT\n\tbool "NoMount Path Redirection Subsystem"\n\tdefault y\n'
+          new = 'config NOMOUNT_LEGACY\n\tbool "Legacy NoMount Path Redirection Subsystem"\n\tdefault n\n'
+          if text.count(old) != 1:
+              raise SystemExit("Expected exactly one legacy NoMount Kconfig entry")
+          kconfig.write_text(text.replace(old, new, 1))
+
+          makefile = Path("fs/Makefile")
+          text = makefile.read_text()
+          old_rule = 'obj-$(CONFIG_NOMOUNT) += nomount.o\n'
+          if text.count(old_rule) != 1:
+              raise SystemExit("Expected exactly one legacy NoMount Makefile rule")
+          makefile.write_text(text.replace(old_rule, "", 1))
+
+          hook_files = (
+              "fs/d_path.c",
+              "fs/namei.c",
+              "fs/proc/task_mmu.c",
+              "fs/readdir.c",
+              "fs/stat.c",
+              "fs/statfs.c",
+          )
+          for name in hook_files:
+              path = Path(name)
+              text = path.read_text()
+              if "#ifdef CONFIG_NOMOUNT" not in text:
+                  raise SystemExit(f"Expected legacy NoMount hooks in {name}")
+              path.write_text(text.replace("CONFIG_NOMOUNT", "CONFIG_NOMOUNT_LEGACY"))
+          PY
+
       - name: Integrate NoMount v2.3.1 in the CI workspace
         shell: bash
         run: |
@@ -109,6 +162,7 @@ jobs:
 
           test -L fs/nomount
           test -f fs/nomount/Kconfig
+          grep -q '#define NOMOUNT_BASE_VERSION "23"' fs/nomount/nomount.h
           test "$(git -C NoMount describe --tags --exact-match)" = "$NOMOUNT_REF"
           grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig
           grep -q 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile
@@ -187,6 +241,10 @@ jobs:
               exit 1
             }
           done
+          if grep -qx 'CONFIG_NOMOUNT_LEGACY=y' out/.config; then
+            echo "Legacy NoMount hooks must remain disabled" >&2
+            exit 1
+          fi
 
           file boot.img dtbo.img
           ls -lh boot.img dtbo.img
@@ -222,6 +280,8 @@ jobs:
             echo "nomount_repository=https://github.com/maxsteeel/nomount"
             echo "nomount_ref=${NOMOUNT_REF}"
             echo "nomount_commit=$(git -C NoMount rev-parse HEAD)"
+            echo "nomount_driver_protocol=23"
+            echo "nomount_module_minimum_protocol=22"
             echo "toolchain=$(clang --version | head -n 1)"
             echo "built_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > artifacts/build-info.txt
