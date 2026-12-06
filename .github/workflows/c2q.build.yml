@@ -139,13 +139,26 @@ jobs:
           test -f fs/Makefile
           test -f fs/Kconfig
 
-          grep -q 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile
-          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig
+          # NoMount setup.sh 有时会因为目录中已有 nomount 字样，
+          # 误以为 Makefile 已经完成修改，因此这里强制补上真正的编译项。
+          if ! grep -Fqx 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile; then
+            printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          fi
+
+          # 确认 Kconfig 已包含 NoMount 配置入口。
+          if ! grep -Fqx 'source "fs/nomount/Kconfig"' fs/Kconfig; then
+            printf '\nsource "fs/nomount/Kconfig"\n' >> fs/Kconfig
+          fi
 
           echo "NoMount integration:"
-          ls -l fs/nomount
-          grep -n "nomount" fs/Makefile
-          grep -n "fs/nomount/Kconfig" fs/Kconfig
+          ls -ld fs/nomount
+
+          echo "fs/Makefile entry:"
+          grep -nF 'obj-$(CONFIG_NOMOUNT) += nomount/' fs/Makefile
+
+          echo "fs/Kconfig entry:"
+          grep -nF 'source "fs/nomount/Kconfig"' fs/Kconfig
+
 
       - name: Enable BakaSU and NoMount
         shell: bash
