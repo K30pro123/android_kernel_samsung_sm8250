@@ -1,0 +1,370 @@
+name: Build c2q BakaSU NoMount Kernel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-c2q:
+    name: Build c2q boot.img and dtbo.img
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout AstroByteX source
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            build-essential \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu \
+            python3 \
+            adb \
+            zip \
+            curl \
+            xz-utils \
+            llvm \
+            lld \
+            dwarves \
+            git \
+            unzip \
+            wget \
+            zstd \
+            jq \
+            ccache
+
+      - name: Download Clang toolchain
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          wget -O llvm.tar.zst \
+            https://github.com/Ylarod/setup-ndk-clang/releases/download/prebuilt/clang-linux-x86-ndk-r29-r563880c.tar.zst
+
+          mkdir -p llvm-21
+
+          tar \
+            --use-compress-program=unzstd \
+            -xf llvm.tar.zst \
+            -C llvm-21
+
+          rm -f llvm.tar.zst
+
+          echo "$GITHUB_WORKSPACE/llvm-21/bin" >> "$GITHUB_PATH"
+
+          "$GITHUB_WORKSPACE/llvm-21/bin/clang" --version
+
+      - name: Initialize BakaSU
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          test -f .gitmodules
+
+          # 将 Astro 原本失效的 KernelSU 地址改为 BakaSU。
+          git config -f .gitmodules \
+            submodule.KernelSU.url \
+            https://github.com/Baka-SU/BakaSU.git
+
+          git config -f .gitmodules \
+            submodule.KernelSU.branch \
+            main
+
+          git submodule sync --recursive
+
+          # 清理 Astro 原本记录的旧 KernelSU。
+          git submodule deinit -f KernelSU || true
+          rm -rf KernelSU
+          rm -rf .git/modules/KernelSU
+
+          # 直接克隆 BakaSU main。
+          # 不使用 git submodule update，
+          # 避免继续拉取 Astro 原本记录的旧 gitlink 提交。
+          git clone \
+            --depth=1 \
+            --branch main \
+            https://github.com/Baka-SU/BakaSU.git \
+            KernelSU
+
+          test -f KernelSU/kernel/Kconfig
+
+          echo "BakaSU remote:"
+          git -C KernelSU remote -v
+
+          echo "BakaSU commit:"
+          git -C KernelSU log -1 --oneline
+
+      - name: Initialize Astro required submodules
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          git submodule update \
+            --init \
+            --depth=1 \
+            Baseband-guard
+
+          git submodule update \
+            --init \
+            --depth=1 \
+            mkbootimg
+
+          test -d Baseband-guard
+          test -f mkbootimg/mkbootimg.py
+
+      - name: Integrate NoMount v2.3.1 into kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          # Linux 4.19 属于 Legacy Kernel，
+          # 需要把 NoMount 内核代码集成进内核源码。
+          curl -fsSL \
+            https://raw.githubusercontent.com/maxsteeel/nomount/master/kernel/setup.sh \
+            | bash -s v2.3.1
+
+          test -L fs/nomount
+          test -f fs/Makefile
+          test -f fs/Kconfig
+
+          # setup.sh 某些情况下会误判 Makefile 已经修改，
+          # 所以这里强制检查并补充真正的编译入口。
+          if ! grep -Fqx \
+            'obj-$(CONFIG_NOMOUNT) += nomount/' \
+            fs/Makefile; then
+            printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          fi
+
+          # 确保 fs/Kconfig 包含 NoMount 配置入口。
+          if ! grep -Fqx \
+            'source "fs/nomount/Kconfig"' \
+            fs/Kconfig; then
+            printf '\nsource "fs/nomount/Kconfig"\n' >> fs/Kconfig
+          fi
+
+          echo "NoMount link:"
+          ls -ld fs/nomount
+
+          echo "NoMount fs/Makefile entry:"
+          grep -nF \
+            'obj-$(CONFIG_NOMOUNT) += nomount/' \
+            fs/Makefile
+
+          echo "NoMount fs/Kconfig entry:"
+          grep -nF \
+            'source "fs/nomount/Kconfig"' \
+            fs/Kconfig
+
+      - name: Configure BakaSU for Linux 4.19 and enable NoMount
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          CONFIG_FILE="arch/arm64/configs/ksu.config"
+
+          test -f "$CONFIG_FILE"
+
+          # 删除 Astro 原有的旧版 KernelSU 选项。
+          # 这些选项可能不再存在于当前 BakaSU Kconfig。
+          sed -i \
+            -e '/^CONFIG_KSU_HACK_ARM64_BRANCH_LINK=/d' \
+            -e '/^CONFIG_KSU_LSM_SECURITY_HOOKS=/d' \
+            -e '/^CONFIG_KSU_FEATURE_SULOG=/d' \
+            -e '/^CONFIG_KSU_FEATURE_ADBROOT=/d' \
+            -e '/^CONFIG_KSU_FEATURE_ADBROOT_DEFAULT_ENABLE=/d' \
+            -e '/^CONFIG_KSU_HOSTSREDIRECT=/d' \
+            -e '/^CONFIG_KSU_ENABLE_FULL_UID_CHECKS=/d' \
+            -e '/^CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED=/d' \
+            -e '/^CONFIG_KSU_NOPRINTK=/d' \
+            -e '/^CONFIG_KSU_SHELL_HAS_SU_ALWAYS=/d' \
+            -e '/^CONFIG_KSU_HEURISTIC_IN_TREE_BUILD=/d' \
+            "$CONFIG_FILE"
+
+          # 删除可能残留的旧 Hook 选择。
+          sed -i \
+            -e '/^CONFIG_KSU_MANUAL_HOOK=/d' \
+            -e '/^CONFIG_KSU_TRACEPOINT_HOOK=/d' \
+            -e '/^# CONFIG_KSU_TRACEPOINT_HOOK is not set$/d' \
+            -e '/^CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=/d' \
+            -e '/^CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=/d' \
+            -e '/^CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=/d' \
+            "$CONFIG_FILE"
+
+          # BakaSU 基础功能。
+          echo 'CONFIG_KSU=y' >> "$CONFIG_FILE"
+
+          # Astro 是 Linux 4.19 非 GKI 内核，
+          # 必须使用 Manual Hook，而不是 Tracepoint Hook。
+          echo 'CONFIG_KSU_MANUAL_HOOK=y' >> "$CONFIG_FILE"
+          echo '# CONFIG_KSU_TRACEPOINT_HOOK is not set' >> "$CONFIG_FILE"
+
+          # Linux 4.19 使用 BakaSU 自动 LSM/input Hook。
+          echo 'CONFIG_KSU_MANUAL_HOOK_AUTO_SETUID_HOOK=y' >> "$CONFIG_FILE"
+          echo 'CONFIG_KSU_MANUAL_HOOK_AUTO_INITRC_HOOK=y' >> "$CONFIG_FILE"
+          echo 'CONFIG_KSU_MANUAL_HOOK_AUTO_INPUT_HOOK=y' >> "$CONFIG_FILE"
+
+          # BakaSU 在关闭 KALLSYMS_ALL 时会检查 SELinux 静态符号。
+          # 开启该选项可以避免 write_op、
+          # sel_handle_status_ops 等符号检查导致编译中止。
+          echo 'CONFIG_KALLSYMS_ALL=y' >> "$CONFIG_FILE"
+
+          # 启用已经集成到 fs/nomount 的 NoMount。
+          echo 'CONFIG_NOMOUNT=y' >> "$CONFIG_FILE"
+
+          echo "Requested configuration:"
+          grep -E \
+            '^CONFIG_(KSU|KALLSYMS_ALL|NOMOUNT)=' \
+            "$CONFIG_FILE"
+
+          grep -E \
+            '^CONFIG_KSU_MANUAL_HOOK|^# CONFIG_KSU_TRACEPOINT_HOOK|^CONFIG_KSU_MANUAL_HOOK_AUTO_' \
+            "$CONFIG_FILE"
+
+      - name: Prevent old KernelSU refetch
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          test -f build_boot.sh
+
+          # Astro 原版 build_boot.sh 中有：
+          # git submodule update --init --recursive
+          #
+          # 该命令会再次尝试拉取已经不存在的旧 KernelSU 提交，
+          # 所以将它删除。BakaSU、Baseband-guard 和 mkbootimg
+          # 已经在前面的步骤中初始化完成。
+          sed -i \
+            '/^[[:space:]]*git submodule update --init --recursive[[:space:]]*$/d' \
+            build_boot.sh
+
+          echo "Remaining submodule commands:"
+          grep -n "git submodule" build_boot.sh || true
+
+          test -f KernelSU/kernel/Kconfig
+          test -f mkbootimg/mkbootimg.py
+
+      - name: Check Astro build files
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          test -f build_boot.sh
+          test -f mkbootimg/mkbootimg.py
+          test -e boot/ramdisk
+          test -f tools/mkdtimg
+
+          chmod +x build_boot.sh
+          chmod +x tools/mkdtimg
+
+          echo "Astro build files:"
+          ls -lh build_boot.sh
+          ls -lh mkbootimg/mkbootimg.py
+          ls -ld boot/ramdisk
+          ls -lh tools/mkdtimg
+
+      - name: Clean previous build output
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          rm -rf out
+          rm -f boot.img
+          rm -f dtbo.img
+          rm -f build.log
+
+      - name: Build c2q boot.img and dtbo.img
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          chmod +x build_boot.sh
+
+          ./build_boot.sh \
+            c2q \
+            "$GITHUB_WORKSPACE/llvm-21" \
+            2>&1 | tee build.log
+
+      - name: Verify final kernel configuration and output
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          test -s boot.img
+          test -s dtbo.img
+          test -s out/.config
+
+          echo "Final kernel configuration:"
+          grep -E \
+            '^CONFIG_(KSU|KALLSYMS_ALL|NOMOUNT)=' \
+            out/.config
+
+          grep -E \
+            '^CONFIG_KSU_MANUAL_HOOK|^# CONFIG_KSU_TRACEPOINT_HOOK|^CONFIG_KSU_MANUAL_HOOK_AUTO_' \
+            out/.config
+
+          grep -q '^CONFIG_KSU=y$' out/.config
+          grep -q '^CONFIG_KALLSYMS_ALL=y$' out/.config
+          grep -q '^CONFIG_NOMOUNT=y$' out/.config
+
+          echo
+          echo "Generated files:"
+          ls -lh boot.img
+          ls -lh dtbo.img
+
+      - name: Download matching NoMount v2.3.1 module
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          NOMOUNT_URL="https://github.com/maxsteeel/nomount/releases/download/v2.3.1/NoMount-v2.3.1-release-785.zip"
+
+          curl -fL \
+            "$NOMOUNT_URL" \
+            -o NoMount-v2.3.1.zip
+
+          test -s NoMount-v2.3.1.zip
+
+          echo "Downloaded NoMount module:"
+          ls -lh NoMount-v2.3.1.zip
+
+      - name: Upload successful build artifacts
+        if: success()
+        uses: actions/upload-artifact@v5
+        with:
+          name: Astro-c2q-BakaSU-NoMount
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            boot.img
+            dtbo.img
+            NoMount-v2.3.1.zip
+            out/.config
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v5
+        with:
+          name: Astro-c2q-build-failure
+          if-no-files-found: warn
+          compression-level: 0
+          path: |
+            build.log
+            out/.config
+            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/dts/dtb
