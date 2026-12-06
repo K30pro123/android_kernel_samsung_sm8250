@@ -70,7 +70,7 @@ jobs:
 
           clang --version || true
 
-      - name: Replace old KernelSU with BakaSU
+      - name: Replace old KernelSU with latest BakaSU
         shell: bash
         run: |
           set -eux
@@ -92,9 +92,11 @@ jobs:
           rm -rf KernelSU
           rm -rf .git/modules/KernelSU
 
-          git submodule update \
-            --init \
+          # 不使用原仓库记录的旧 gitlink 提交，直接克隆 BakaSU main
+          git clone \
             --depth=1 \
+            --branch main \
+            https://github.com/Baka-SU/BakaSU.git \
             KernelSU
 
           test -f KernelSU/kernel/Kconfig
@@ -104,6 +106,7 @@ jobs:
 
           echo "BakaSU commit:"
           git -C KernelSU log -1 --oneline
+
 
       - name: Initialize Astro required submodules
         shell: bash
