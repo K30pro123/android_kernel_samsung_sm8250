@@ -74,7 +74,8 @@ jobs:
           rm -rf .git/modules/KernelSU
 
           git clone --depth=1 --branch main \
-            https://github.com/backslashxx/KernelSU.git KernelSU
+          git clone --depth=1 --branch main \
+           https://github.com/Baka-SU/BakaSU.git KernelSU
 
           test -f KernelSU/kernel/Kconfig
           test -f KernelSU/kernel/Makefile
